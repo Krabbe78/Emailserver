@@ -9,18 +9,24 @@ Rollen:
 from __future__ import annotations
 
 import hmac
+import os
+import json
 import logging
+import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import compose
-from .config import Account, Settings
+from .config import PROVIDERS, Account, Settings, build_account
 from .db import VALID_SCOPES, Store
 from .mail import MailBackend, MailError, get_attachment
 
@@ -107,21 +113,48 @@ class OutboxEditIn(BaseModel):
     from_addr: str | None = None
 
 
+class AccountIn(BaseModel):
+    id: str = Field(min_length=1, max_length=41)
+    email: str = Field(min_length=3, max_length=254)
+    provider: str = ""
+    name: str = ""
+    username: str = ""
+    password: str | None = Field(default=None, description="App-Passwort; leer lassen = unverändert")
+    aliases: list[str] = Field(default_factory=list)
+    imap_host: str = ""
+    imap_port: int | None = None
+    imap_ssl: bool | None = None
+    smtp_host: str = ""
+    smtp_port: int | None = None
+    smtp_security: str = ""
+    smtp_auth: bool | None = None
+    save_sent: bool | None = None
+    sent_folder: str = ""
+    trash_folder: str = ""
+    test: bool = Field(default=True, description="Vor dem Speichern IMAP-Anmeldung testen")
+
+
 ALLOWED_FLAGS = {"\\Seen", "\\Flagged", "\\Answered", "\\Draft"}
 
 
 def create_app(settings: Settings, accounts: dict[str, Account], store: Store,
                backend: MailBackend | None = None) -> FastAPI:
     backend = backend or MailBackend()
+    for cfg, pw in store.load_accounts():  # in der Weboberfläche angelegte Konten
+        try:
+            acc = build_account(dict(cfg), secret=pw, source="web")
+        except ValueError as e:
+            log.warning("Gespeichertes Konto ungültig: %s", e)
+            continue
+        if acc.id in accounts:
+            log.warning("Konto '%s' existiert bereits in der Konfigurationsdatei – Web-Eintrag ignoriert", acc.id)
+            continue
+        accounts[acc.id] = acc
     app = FastAPI(title="MailHub", version="1.0",
                   description="Zentraler Zugriff auf alle Postfächer für den Besitzer und freigegebene Bots.")
 
     # ------------------------------------------------------------ Auth
-    def principal(authorization: str = Header(default="")) -> Principal:
-        scheme, _, token = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not token:
-            raise HTTPException(401, "Authorization: Bearer <Token> fehlt",
-                                headers={"WWW-Authenticate": "Bearer"})
+    def resolve_token(token: str) -> Principal:
         if hmac.compare_digest(token.encode(), settings.admin_token.encode()):
             return Principal(kind="admin", name="owner", scopes=set(VALID_SCOPES), accounts=["*"])
         bot = store.bot_by_key(token)
@@ -133,6 +166,13 @@ def create_app(settings: Settings, accounts: dict[str, Account], store: Store,
             raise HTTPException(403, f"Zugang ist {bot['status']}")
         return Principal(kind="bot", name=bot["name"], scopes=set(bot["scopes"]),
                          accounts=bot["accounts"], bot_id=bot["id"])
+
+    def principal(authorization: str = Header(default="")) -> Principal:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise HTTPException(401, "Authorization: Bearer <Token> fehlt",
+                                headers={"WWW-Authenticate": "Bearer"})
+        return resolve_token(token)
 
     def admin(p: Principal = Depends(principal)) -> Principal:
         if p.kind != "admin":
@@ -445,17 +485,132 @@ def create_app(settings: Settings, accounts: dict[str, Account], store: Store,
         store.audit(p.actor, "bot_create", bot_id=bot["id"])
         return {"bot": bot, "api_key": key}
 
+    # ------------------------------------------------ Konten verwalten
+    @app.get("/api/admin/providers", tags=["admin"])
+    def providers(p: Principal = Depends(admin)):
+        return PROVIDERS
+
+    @app.get("/api/admin/accounts", tags=["admin"])
+    def admin_accounts(p: Principal = Depends(admin)):
+        return [a.admin_view() for a in accounts.values()]
+
+    @app.post("/api/admin/accounts", tags=["admin"])
+    def save_account(body: AccountIn, p: Principal = Depends(admin)):
+        """Konto anlegen oder ändern (Passwort wird verschlüsselt in der Datenbank gespeichert)."""
+        existing = accounts.get(body.id)
+        if existing and existing.source != "web":
+            raise HTTPException(409, "Dieses Konto stammt aus der Konfigurationsdatei und ist dort zu ändern")
+        cfg = body.model_dump(exclude={"password", "test"}, exclude_none=True)
+        cfg = {k: v for k, v in cfg.items() if v != ""}
+        cfg["aliases"] = body.aliases
+        password = body.password or None
+        secret = password or (existing.secret if existing else "")
+        try:
+            acc = build_account(dict(cfg), secret=secret, source="web")
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        if not secret:
+            raise HTTPException(422, "App-Passwort fehlt")
+        folders = None
+        if body.test:
+            folders = len(mail_call(backend.list_folders, acc))
+        store.save_account(acc.id, cfg, password)
+        accounts[acc.id] = acc
+        store.audit(p.actor, "account_save", acc.id, tested=body.test, password_changed=bool(password))
+        return {"account": acc.admin_view(), "folders": folders}
+
+    @app.post("/api/admin/accounts/{acc_id}/test", tags=["admin"])
+    def test_account(acc_id: str, p: Principal = Depends(admin)):
+        acc = need(p, "read", acc_id)
+        return {"ok": True, "folders": len(mail_call(backend.list_folders, acc))}
+
+    @app.delete("/api/admin/accounts/{acc_id}", tags=["admin"])
+    def delete_account(acc_id: str, p: Principal = Depends(admin)):
+        acc = accounts.get(acc_id)
+        if not acc:
+            raise HTTPException(404, "Konto nicht gefunden")
+        if acc.source != "web":
+            raise HTTPException(409, "Konto stammt aus der Konfigurationsdatei")
+        store.delete_account(acc_id)
+        accounts.pop(acc_id, None)
+        store.audit(p.actor, "account_delete", acc_id)
+        return {"ok": True}
+
     @app.get("/api/admin/audit", tags=["admin"])
     def audit(limit: int = Query(200, ge=1, le=2000), p: Principal = Depends(admin)):
         return store.list_audit(limit)
 
-    return app
+    return _with_mcp(app, resolve_token)
 
 
-def build_from_env() -> FastAPI:
+def _with_mcp(app: FastAPI, resolve_token) -> Callable:
+    """Hängt den MCP-Endpunkt (/mcp) vor die REST-API.
+
+    Authentifizierung: Header `Authorization: Bearer mh_…` oder Pfad `/mcp/mh_…`
+    (für Clients wie den Claude-Connector, bei denen man nur eine URL eintragen kann).
+    Nur Bot-Schlüssel – das Admin-Token wird hier bewusst abgelehnt.
+    """
+    from .mcp_server import build_mcp
+
+    mcp = build_mcp(app)
+    mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
+    manager = mcp.session_manager
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with manager.run():
+            yield
+
+    app.router.lifespan_context = lifespan
+
+    async def deny(send, status: int, detail: str) -> None:
+        body = json.dumps({"detail": detail}).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def asgi(scope, receive, send):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if not (path == "/mcp" or path.startswith("/mcp/")):
+            return await app(scope, receive, send)
+        token = path[len("/mcp/"):].strip("/") if path.startswith("/mcp/") else ""
+        headers = [(k, v) for k, v in scope["headers"] if k.lower() != b"authorization"]
+        if not token:
+            auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
+            scheme, _, token = auth.partition(" ")
+            if scheme.lower() != "bearer":
+                token = ""
+        if not token:
+            return await deny(send, 401, "Bot-Schlüssel fehlt (Header oder /mcp/<schlüssel>)")
+        try:
+            p = await anyio.to_thread.run_sync(resolve_token, token)
+        except HTTPException as e:
+            return await deny(send, e.status_code, e.detail)
+        if p.kind != "bot":
+            return await deny(send, 403, "Für MCP bitte einen Bot-Schlüssel verwenden, nicht das Admin-Token")
+        headers.append((b"authorization", f"Bearer {token}".encode()))
+        await manager.handle_request({**scope, "headers": headers, "path": "/mcp", "raw_path": b"/mcp"},
+                                     receive, send)
+
+    asgi.fastapi = app  # type: ignore[attr-defined]
+    return asgi
+
+
+class _RedactKeys(logging.Filter):
+    """Entfernt Bot-Schlüssel aus Zugriffslogs (z. B. /mcp/mh_…)."""
+    pattern = re.compile(r"mh_[A-Za-z0-9_-]+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(self.pattern.sub("mh_***", a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+def build_from_env() -> Callable:
     from .config import load_accounts, load_settings
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("uvicorn.access").addFilter(_RedactKeys())
     settings = load_settings()
-    accounts = load_accounts(settings.accounts_file)
+    accounts = load_accounts(settings.accounts_file, os.environ.get("MAILHUB_ACCOUNTS_YAML"))
     log.info("MailHub: %d Konto(en) geladen: %s", len(accounts), ", ".join(accounts) or "-")
-    return create_app(settings, accounts, Store(settings.db_path))
+    return create_app(settings, accounts, Store(settings.db_path, settings.secret_key))

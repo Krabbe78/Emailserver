@@ -1,0 +1,75 @@
+# Bringt den MailHub auf Fly.io – ganz ohne eigenen Rechner.
+# Einmalig in GitHub (Settings › Secrets and variables › Actions) anlegen:
+#   Secrets:   FLY_API_TOKEN, MAILHUB_ADMIN_TOKEN, MAILHUB_SECRET_KEY
+#              optional MAILHUB_NOTIFY_WEBHOOK (z. B. https://ntfy.sh/<geheimes-topic>)
+#   Variable:  FLY_APP_NAME (weltweit eindeutig, z. B. mailhub-<irgendwas>)
+# Danach läuft das Deployment bei jedem Push auf main oder per "Run workflow".
+name: Deploy to Fly.io
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-fly
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      APP: ${{ vars.FLY_APP_NAME }}
+      ADMIN_TOKEN: ${{ secrets.MAILHUB_ADMIN_TOKEN }}
+      SECRET_KEY: ${{ secrets.MAILHUB_SECRET_KEY }}
+      NOTIFY: ${{ secrets.MAILHUB_NOTIFY_WEBHOOK }}
+    steps:
+      - name: Konfiguration prüfen
+        id: check
+        run: |
+          missing=""
+          [ -n "$FLY_API_TOKEN" ] || missing="$missing FLY_API_TOKEN"
+          [ -n "$APP" ]           || missing="$missing FLY_APP_NAME(Variable)"
+          [ ${#ADMIN_TOKEN} -ge 24 ] || missing="$missing MAILHUB_ADMIN_TOKEN(min.24 Zeichen)"
+          [ ${#SECRET_KEY} -ge 24 ]  || missing="$missing MAILHUB_SECRET_KEY(min.24 Zeichen)"
+          if [ -n "$missing" ]; then
+            echo "::warning::Deployment übersprungen, es fehlt:$missing"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.ready == 'true'
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+        if: steps.check.outputs.ready == 'true'
+
+      - name: App und Speicher anlegen (nur beim ersten Mal)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          flyctl status -a "$APP" >/dev/null 2>&1 || flyctl apps create "$APP" --org personal
+          if ! flyctl volumes list -a "$APP" --json | jq -e 'length > 0' >/dev/null; then
+            flyctl volumes create mailhub_data -a "$APP" --region fra --size 1 --yes
+          fi
+
+      - name: Geheimnisse setzen
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          args="MAILHUB_ADMIN_TOKEN=$ADMIN_TOKEN MAILHUB_SECRET_KEY=$SECRET_KEY MAILHUB_PUBLIC_URL=https://$APP.fly.dev"
+          [ -n "$NOTIFY" ] && args="$args MAILHUB_NOTIFY_WEBHOOK=$NOTIFY"
+          flyctl secrets set -a "$APP" --stage $args
+
+      - name: Deployen
+        if: steps.check.outputs.ready == 'true'
+        run: flyctl deploy -a "$APP" --remote-only --ha=false --wait-timeout 300
+
+      - name: Erreichbarkeit prüfen
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS "https://$APP.fly.dev/health" && exit 0
+            sleep 6
+          done
+          echo "::error::MailHub antwortet nicht"; exit 1

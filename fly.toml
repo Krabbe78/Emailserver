@@ -1,0 +1,35 @@
+# Fly.io-Konfiguration. Der App-Name wird vom GitHub-Workflow gesetzt (Variable FLY_APP_NAME).
+app = "mailhub"
+primary_region = "fra"   # Frankfurt
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  MAILHUB_HOST = "0.0.0.0"
+  MAILHUB_PORT = "8000"
+  MAILHUB_DB = "/app/data/mailhub.sqlite3"
+  MAILHUB_TRUSTED_PROXIES = "*"
+
+# Dauerhafter Speicher für Datenbank (Bots, Postausgang, verschlüsselte Konten, Protokoll)
+[[mounts]]
+  source = "mailhub_data"
+  destination = "/app/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "off"     # immer erreichbar
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

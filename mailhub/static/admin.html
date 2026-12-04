@@ -31,6 +31,11 @@
   #toast { position:fixed; bottom:16px; right:16px; padding:10px 14px; border-radius:8px; background:var(--text); color:var(--bg); display:none; max-width:420px; }
   .grid { display:grid; grid-template-columns:110px 1fr; gap:6px 10px; align-items:center; }
   .hidden { display:none; }
+  @media (max-width: 700px) {
+    header { flex-wrap:wrap; gap:6px; padding:10px; } nav { order:3; width:100%; overflow-x:auto; white-space:nowrap; }
+    main { padding:10px; } .grid { grid-template-columns:1fr; } input, select { width:100%; } input[type=checkbox] { width:auto; }
+    td:nth-child(3) { display:none; }
+  }
 </style>
 </head>
 <body>
@@ -39,6 +44,7 @@
   <nav id="nav" class="hidden">
     <button data-tab="approvals" class="active">Freigaben</button>
     <button data-tab="mail">Postfächer</button>
+    <button data-tab="accounts">Konten</button>
     <button data-tab="bots">Bots</button>
     <button data-tab="history">Verlauf</button>
   </nav>
@@ -63,6 +69,7 @@
     <div id="msgList" class="card"></div>
     <div id="msgView"></div>
   </section>
+  <section id="accounts" class="hidden"></section>
   <section id="bots" class="hidden"></section>
   <section id="history" class="hidden"></section>
 </main>
@@ -103,9 +110,8 @@ async function login() {
   if (me.kind !== "admin") { toast("Kein Admin-Token"); return logout(); }
   sessionStorage.setItem("mh_token", TOKEN);
   $("#login").classList.add("hidden"); $("#nav").classList.remove("hidden"); $("#logout").classList.remove("hidden");
-  ACCOUNTS = await api("GET", "/api/accounts");
-  $("#accSel").replaceChildren(...ACCOUNTS.map(a => el("option", { value: a.id }, `${a.id} – ${a.email}`)));
-  show("approvals");
+  await refreshAccounts();
+  show(ACCOUNTS.length ? "approvals" : "accounts");
 }
 $("#loginBtn").onclick = () => { TOKEN = $("#token").value.trim(); guarded(login); };
 $("#token").onkeydown = (e) => { if (e.key === "Enter") $("#loginBtn").click(); };
@@ -114,8 +120,75 @@ document.querySelectorAll("#nav button").forEach(b => b.onclick = () => show(b.d
 
 function show(tab) {
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  ["approvals", "mail", "bots", "history"].forEach(t => $("#" + t).classList.toggle("hidden", t !== tab));
-  guarded({ approvals: loadApprovals, mail: loadFolders, bots: loadBots, history: loadHistory }[tab]);
+  ["approvals", "mail", "accounts", "bots", "history"].forEach(t => $("#" + t).classList.toggle("hidden", t !== tab));
+  guarded({ approvals: loadApprovals, mail: loadFolders, accounts: loadAccounts, bots: loadBots, history: loadHistory }[tab]);
+}
+
+async function refreshAccounts() {
+  ACCOUNTS = await api("GET", "/api/accounts");
+  $("#accSel").replaceChildren(...ACCOUNTS.map(a => el("option", { value: a.id }, `${a.id} – ${a.email}`)));
+}
+
+// ------------------------------------------------------------------- Konten
+const PROVIDER_LABELS = { icloud: "iCloud", gmail: "Gmail", gmx: "GMX", webde: "web.de", tonline: "T-Online", ionos: "IONOS", posteo: "Posteo", "": "Anderer Anbieter (manuell)" };
+async function loadAccounts() {
+  const list = await api("GET", "/api/admin/accounts");
+  const sec = $("#accounts");
+  sec.replaceChildren(el("h2", {}, "E-Mail-Konten"));
+  if (!list.length) sec.append(el("p", { class: "muted" }, "Noch keine Konten. Lege unten dein erstes Konto an."));
+  for (const a of list) {
+    sec.append(el("div", { class: "card" },
+      el("div", { class: "row" }, el("strong", {}, a.id), el("span", {}, a.email),
+        el("span", { class: "badge " + (a.has_password ? "active" : "failed") }, a.has_password ? "Passwort hinterlegt" : "Passwort fehlt"),
+        el("span", { class: "muted" }, `${a.imap_host} · ${a.source === "web" ? "in der Weboberfläche angelegt" : "aus Konfigurationsdatei"}`)),
+      a.aliases.length ? el("div", { class: "muted" }, "Aliase: " + a.aliases.join(", ")) : null,
+      el("div", { class: "row", style: "margin-top:8px" },
+        el("button", { class: "btn", onclick: () => guarded(async () => { const r = await api("POST", `/api/admin/accounts/${a.id}/test`); toast(`Verbindung ok – ${r.folders} Ordner`); }) }, "Verbindung testen"),
+        a.source === "web" ? el("button", { class: "btn", onclick: () => accountForm(a) }, "Bearbeiten") : null,
+        a.source === "web" ? el("button", { class: "btn danger", onclick: () => guarded(async () => { if (!confirm(`Konto ${a.id} aus dem MailHub entfernen? (Das Postfach selbst bleibt unberührt.)`)) return; await api("DELETE", `/api/admin/accounts/${a.id}`); await refreshAccounts(); loadAccounts(); }) }, "Entfernen") : null)));
+  }
+  sec.append(el("div", { id: "accForm" }));
+  accountForm(null);
+}
+function accountForm(a) {
+  const f = {};
+  const inp = (k, attrs = {}) => (f[k] = el("input", { size: 40, ...attrs }));
+  const provider = el("select", {}, ...Object.entries(PROVIDER_LABELS).map(([k, v]) => el("option", { value: k }, v)));
+  provider.value = a ? a.provider : "icloud";
+  const manual = el("div", { class: "grid" },
+    "IMAP-Server", inp("imap_host", { placeholder: "imap.example.com" }), "IMAP-Port", inp("imap_port", { value: "993", type: "number" }),
+    "SMTP-Server", inp("smtp_host", { placeholder: "smtp.example.com" }), "SMTP-Port", inp("smtp_port", { value: "587", type: "number" }),
+    "SMTP-Sicherheit", (f.smtp_security = el("select", {}, el("option", { value: "starttls" }, "STARTTLS (587)"), el("option", { value: "ssl" }, "SSL/TLS (465)"))));
+  const syncManual = () => manual.classList.toggle("hidden", provider.value !== "");
+  provider.onchange = syncManual;
+  const form = el("div", { class: "card" }, el("h3", {}, a ? `Konto ${a.id} bearbeiten` : "Konto hinzufügen"),
+    el("div", { class: "grid" },
+      "Anbieter", provider,
+      "Kurzname (ID)", inp("id", { placeholder: "z. B. icloud, gmail, firma", pattern: "[a-z0-9_-]+", ...(a ? { disabled: "" } : {}) }),
+      "E-Mail-Adresse", inp("email", { type: "email", placeholder: "du@example.com" }),
+      "Anzeigename", inp("name", { placeholder: "Vor- und Nachname (beim Senden)" }),
+      "Benutzername", inp("username", { placeholder: "leer = E-Mail-Adresse" }),
+      "App-Passwort", inp("password", { type: "password", autocomplete: "new-password", placeholder: a ? "leer lassen = unverändert" : "App-spezifisches Passwort" }),
+      "Aliase", inp("aliases", { placeholder: "weitere Adressen, kommagetrennt" })),
+    manual,
+    el("div", { class: "row", style: "margin-top:10px" },
+      el("button", { class: "btn primary", onclick: () => guarded(async () => {
+        const body = { id: f.id.value.trim().toLowerCase(), provider: provider.value, email: f.email.value.trim(), name: f.name.value.trim(),
+          username: f.username.value.trim(), password: f.password.value || null, aliases: f.aliases.value.split(",").map(x => x.trim()).filter(Boolean), test: true };
+        if (!provider.value) Object.assign(body, { imap_host: f.imap_host.value.trim(), imap_port: +f.imap_port.value, smtp_host: f.smtp_host.value.trim(), smtp_port: +f.smtp_port.value, smtp_security: f.smtp_security.value });
+        toast("Teste Verbindung…");
+        const r = await api("POST", "/api/admin/accounts", body);
+        toast(`Gespeichert – Verbindung ok (${r.folders} Ordner)`); await refreshAccounts(); loadAccounts();
+      }) }, "Verbindung testen & speichern"),
+      a ? el("button", { class: "btn", onclick: () => accountForm(null) }, "Abbrechen") : null),
+    el("p", { class: "muted" }, "App-Passwörter: iCloud → appleid.apple.com › Anmeldung & Sicherheit › App-spezifische Passwörter · Gmail → myaccount.google.com › Sicherheit › App-Passwörter · GMX/web.de → Einstellungen › POP3/IMAP aktivieren. Das Passwort wird verschlüsselt gespeichert."));
+  if (a) {
+    for (const k of ["id", "email", "name", "username", "imap_host", "imap_port", "smtp_host", "smtp_port"]) f[k].value = a[k] ?? "";
+    f.smtp_security.value = a.smtp_security; f.aliases.value = a.aliases.join(", ");
+  }
+  syncManual();
+  $("#accForm").replaceChildren(form);
+  if (a) form.scrollIntoView({ behavior: "smooth" });
 }
 
 // ---------------------------------------------------------------- Freigaben

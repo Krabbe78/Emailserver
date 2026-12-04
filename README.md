@@ -12,8 +12,8 @@ vom Alias). Eine Kopie landet in „Gesendet“, und das Original wird als beant
 
 ```
 Claude (MCP) ─┐                       ┌─ IMAP ─▶ iCloud, Gmail, GMX, …   (lesen/verwalten)
-Bots (HTTPS) ─┼─▶ MailHub (Rechte, ───┤
-Du (/admin) ──┘   Postausgang, Log)   └─ SMTP ─▶ jeweiliges Konto     (nur nach Freigabe)
+Bots (HTTPS) ─┼─▶ MailHub in der ─────┤
+Du (/admin) ──┘   Cloud (24/7)        └─ SMTP ─▶ jeweiliges Konto     (nur nach Freigabe)
 ```
 
 > MailHub ist **kein** eigener Mailserver mit eigenen Domains/MX-Einträgen. Er verbindet sich mit
@@ -35,11 +35,34 @@ Du (/admin) ──┘   Postausgang, Log)   └─ SMTP ─▶ jeweiliges Konto 
 * Jede Aktion (Lesen, Verschieben, Löschen, Senden …) steht im **Audit-Log**.
 * Optional bekommst du eine **Push-Nachricht** bei neuen Freigabe-Anfragen (z. B. über die ntfy-App).
 
-## Einrichtung
+## Einrichtung ohne eigenen Rechner (Cloud, empfohlen)
 
-### 1. App-Passwörter besorgen
+Der MailHub läuft rund um die Uhr bei **Fly.io** (Rechenzentrum Frankfurt, ca. 3–5 € im Monat).
+Alles Weitere erledigst du im Browser, auch am Handy. Konten und App-Passwörter trägst du in der
+Weboberfläche ein, Freigaben erteilst du dort ebenfalls. Claude greift über einen Connector direkt
+auf den MailHub zu.
 
-Für fast alle Anbieter brauchst du ein **App-spezifisches Passwort** statt deines normalen Passworts:
+1. **Fly.io-Konto** anlegen (fly.io, Zahlungsmittel hinterlegen).
+   Unter *Account › Access Tokens* einen Token erstellen.
+2. **Zwei Zufallsschlüssel** erzeugen, je mindestens 32 Zeichen, z. B. mit einem Passwortmanager:
+   einen als Admin-Token (zum Anmelden) und einen als Verschlüsselungsschlüssel.
+3. In **GitHub** unter *Settings › Secrets and variables › Actions* anlegen:
+   * Secrets: `FLY_API_TOKEN`, `MAILHUB_ADMIN_TOKEN`, `MAILHUB_SECRET_KEY`,
+     optional `MAILHUB_NOTIFY_WEBHOOK` (siehe Push-Benachrichtigung)
+   * Variable: `FLY_APP_NAME`, z. B. `mailhub-timo-7k2` (wird Teil der Adresse)
+4. Unter *Actions › Deploy to Fly.io › Run workflow* starten. Danach läuft das Deployment auch bei
+   jedem Push auf `main` automatisch. Beim ersten Lauf werden App und Speicher angelegt.
+5. `https://<FLY_APP_NAME>.fly.dev/admin` öffnen, mit dem Admin-Token anmelden und unter
+   **Konten** jede Adresse hinzufügen. Dafür reichen Anbieter, Adresse und App-Passwort, die
+   Verbindung wird vor dem Speichern getestet.
+6. Unter **Bots** einen Zugang für Claude anlegen und den Schlüssel notieren (siehe unten).
+
+**Push-Benachrichtigung bei Freigaben:** App *ntfy* installieren, ein langes, zufälliges Topic
+abonnieren und `https://ntfy.sh/<topic>` als `MAILHUB_NOTIFY_WEBHOOK` hinterlegen.
+
+### App-Passwörter
+
+Fast alle Anbieter verlangen ein **App-spezifisches Passwort** statt deines normalen Passworts:
 
 | Anbieter | Wo | Hinweis |
 |---|---|---|
@@ -48,26 +71,25 @@ Für fast alle Anbieter brauchst du ein **App-spezifisches Passwort** statt dein
 | GMX / web.de | Einstellungen → POP3/IMAP-Abruf aktivieren | ggf. App-Passwort bei 2FA |
 | Outlook/Hotmail | ⚠️ Microsoft erlaubt für private Konten kein Passwort-IMAP mehr (nur OAuth) | Weiterleitung an ein anderes Konto als Umweg |
 
-### 2. Konfigurieren
+Die Passwörter liegen verschlüsselt in der Datenbank. Der Schlüssel `MAILHUB_SECRET_KEY` existiert nur
+als Secret beim Hoster.
+
+### Alternative: eigener Server (VPS)
+
+Auf einem kleinen VPS (z. B. Hetzner, ab ca. 4 € im Monat) mit Docker:
 
 ```bash
-cp config/accounts.example.yaml config/accounts.yaml   # Konten eintragen
-cp .env.example .env                                   # Token + App-Passwörter eintragen
-python -c 'import secrets; print(secrets.token_urlsafe(32))'   # → MAILHUB_ADMIN_TOKEN
+cp .env.example .env    # MAILHUB_ADMIN_TOKEN, MAILHUB_SECRET_KEY, MAILHUB_DOMAIN eintragen
+docker compose up -d --build     # inkl. automatischem HTTPS über Caddy
 ```
 
-Die Passwort-Variable heißt `MAILHUB_PW_<KONTO-ID>`, z. B. Konto-ID `icloud` → `MAILHUB_PW_ICLOUD`.
+Ohne eigene Domain funktioniert `MAILHUB_DOMAIN=<ip-mit-bindestrichen>.sslip.io`, z. B. `49-12-1-2.sslip.io`.
 
-### 3. Starten
+Konten können statt über die Weboberfläche auch in `config/accounts.yaml` stehen (Vorlage:
+`config/accounts.example.yaml`, Passwörter dann als `MAILHUB_PW_<ID>` in `.env`). Das eignet sich
+für Server, die du per Datei verwaltest. Bei Fly.io geht das auch als Secret `MAILHUB_ACCOUNTS_YAML`.
 
-**Mit Docker (empfohlen, Server mit eigener Domain, automatisches HTTPS):**
-
-```bash
-# DNS: mail.example.com → IP des Servers; in .env MAILHUB_DOMAIN setzen
-docker compose up -d --build
-```
-
-**Lokal ohne Docker:**
+### Lokal zum Ausprobieren
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
@@ -76,15 +98,13 @@ set -a; . ./.env; set +a
 python -m mailhub            # http://127.0.0.1:8000/admin
 ```
 
-Für Bots, die von außen zugreifen sollen, muss MailHub per **HTTPS** erreichbar sein, entweder
-über den mitgelieferten Caddy oder z. B. über einen Cloudflare-/Tailscale-Tunnel.
+### Verwaltungsoberfläche
 
-### 4. Verwaltung
-
-`https://<deine-domain>/admin` öffnen und mit dem Admin-Token anmelden:
+`https://<deine-adresse>/admin`, funktioniert auch auf dem Handy:
 
 * **Freigaben**: Entwürfe prüfen, bearbeiten (Absender, Empfänger, Betreff, Text), dann *Freigeben & senden* oder *Ablehnen*
 * **Postfächer**: alle Konten durchsehen, lesen, verschieben, löschen, selbst antworten
+* **Konten**: Adressen hinzufügen, ändern, testen, entfernen
 * **Bots**: Anmeldungen freigeben, Rechte und Konten festlegen, Zugänge sperren
 * **Verlauf**: Postausgang und vollständiges Protokoll
 
@@ -108,34 +128,24 @@ Mit `MAILHUB_ALLOW_REGISTRATION=false` schaltest du die Selbst-Anmeldung ab.
 
 Unter *Bots → Bot direkt anlegen* bekommst du sofort einen aktiven Schlüssel.
 
-### Claude (MCP)
+### Claude (MCP), läuft im Server
 
-MailHub bringt einen MCP-Server mit. Er nutzt die REST-API mit einem Bot-Schlüssel, deshalb gelten
-für Claude dieselben Rechte und dieselbe Freigabepflicht wie für jeden anderen Bot.
+Der MailHub stellt selbst einen MCP-Endpunkt bereit. Für Claude gelten dieselben Rechte und dieselbe
+Freigabepflicht wie für jeden anderen Bot. Senden kann Claude also nie, nur entwerfen.
 
-Claude Desktop / Claude Code (`claude_desktop_config.json` bzw. `.mcp.json`):
+* **Claude-App (claude.ai, Desktop, Handy):** *Einstellungen › Connectors › Eigenen Connector hinzufügen*,
+  URL: `https://<deine-adresse>/mcp/<bot-schlüssel>`
+  (Den Schlüssel trägst du in die URL ein, weil der Connector keine eigenen Header unterstützt. Die
+  Adresse also wie ein Passwort behandeln. Der Schlüssel wird aus den Server-Logs entfernt.)
+* **Claude Code / Clients mit Header-Unterstützung:**
+  `claude mcp add --transport http mailhub https://<deine-adresse>/mcp --header "Authorization: Bearer mh_…"`
+* **Lokal über stdio** (optional): `MAILHUB_URL=… MAILHUB_API_KEY=mh_… python -m mailhub.mcp_server`
 
-```json
-{
-  "mcpServers": {
-    "mailhub": {
-      "command": "python",
-      "args": ["-m", "mailhub.mcp_server"],
-      "cwd": "/pfad/zu/Emailserver",
-      "env": {
-        "MAILHUB_URL": "https://mail.example.com",
-        "MAILHUB_API_KEY": "mh_…"
-      }
-    }
-  }
-}
-```
+Das Admin-Token wird am MCP-Endpunkt bewusst abgelehnt. Dort sind nur Bot-Schlüssel erlaubt.
 
 Werkzeuge: `list_accounts`, `list_folders`, `list_messages`, `list_all_inboxes`, `read_message`,
 `move_messages`, `delete_messages`, `set_flags`, `draft_reply`, `draft_new_mail`,
 `outbox_status`, `cancel_draft`.
-
-Als HTTP-MCP-Server (für Remote-Clients): `python -m mailhub.mcp_server --http 8765`.
 
 ### REST-API (für alle anderen Bots)
 
@@ -160,7 +170,7 @@ Authentifizierung: `Authorization: Bearer <api_key>`. Interaktive Doku unter `/d
 
 ## Sicherheit
 
-* App-Passwörter liegen nur in Umgebungsvariablen, nie in der Konfiguration oder Datenbank.
+* App-Passwörter liegen verschlüsselt in der Datenbank (Fernet, Schlüssel nur als Secret beim Hoster) oder als Umgebungsvariable, nie im Klartext in Dateien.
 * Bot-Schlüssel werden nur als SHA-256-Hash gespeichert.
 * Versand ist ausschließlich mit dem Admin-Token möglich. Ein Statuswechsel verhindert doppeltes Senden.
 * Absender müssen zum Konto gehören (Hauptadresse oder eingetragener Alias). Adressen und

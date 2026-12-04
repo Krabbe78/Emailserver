@@ -1,6 +1,7 @@
 """SQLite-Speicher für Bots (API-Schlüssel), Postausgang (Freigaben) und Audit-Log."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import secrets
@@ -50,6 +51,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     sent_at REAL,
     message_id TEXT
 );
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    config TEXT NOT NULL,
+    password_enc TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -66,7 +73,12 @@ def hash_key(key: str) -> str:
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, secret_key: str = ""):
+        self._fernet = None
+        if secret_key:
+            from cryptography.fernet import Fernet
+            digest = hashlib.sha256(b"mailhub-account-passwords:" + secret_key.encode()).digest()
+            self._fernet = Fernet(base64.urlsafe_b64encode(digest))
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
@@ -179,6 +191,38 @@ class Store:
         params += [item_id, from_status]
         cur = self._exec(f"UPDATE outbox SET {', '.join(sets)} WHERE id=? AND status=?", tuple(params))
         return cur.rowcount == 1
+
+    # ------------------------------------------------------------- Konten
+    def save_account(self, acc_id: str, config: dict, password: str | None) -> None:
+        """Speichert ein in der Weboberfläche angelegtes Konto. password=None → altes behalten."""
+        if password is not None and not self._fernet:
+            raise RuntimeError("Kein Schlüssel zum Verschlüsseln von Passwörtern konfiguriert")
+        enc = self._fernet.encrypt(password.encode()).decode() if password else None
+        with self._lock:
+            row = self._conn.execute("SELECT password_enc FROM accounts WHERE id=?", (acc_id,)).fetchone()
+            if enc is None:
+                enc = row["password_enc"] if row else ""
+            self._conn.execute(
+                "INSERT INTO accounts (id, config, password_enc, updated_at) VALUES (?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET config=excluded.config, password_enc=excluded.password_enc,"
+                " updated_at=excluded.updated_at",
+                (acc_id, json.dumps(config), enc, time.time()))
+
+    def load_accounts(self) -> list[tuple[dict, str]]:
+        """[(config, klartext-passwort)] – Passwort leer, falls nicht entschlüsselbar."""
+        out = []
+        for r in self._exec("SELECT * FROM accounts ORDER BY id").fetchall():
+            pw = ""
+            if r["password_enc"] and self._fernet:
+                try:
+                    pw = self._fernet.decrypt(r["password_enc"].encode()).decode()
+                except Exception:
+                    pw = ""  # Schlüssel geändert → Passwort muss neu eingegeben werden
+            out.append((json.loads(r["config"]), pw))
+        return out
+
+    def delete_account(self, acc_id: str) -> bool:
+        return self._exec("DELETE FROM accounts WHERE id=?", (acc_id,)).rowcount == 1
 
     # --------------------------------------------------------------- Audit
     def audit(self, actor: str, action: str, account_id: str | None = None, **details) -> None:

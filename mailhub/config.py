@@ -72,9 +72,14 @@ class Account:
     sent_folder: str | None = None
     trash_folder: str | None = None
     aliases: list[str] = field(default_factory=list)
+    provider: str = ""
+    secret: str = field(default="", repr=False)   # Passwort aus der Weboberfläche (verschlüsselt gespeichert)
+    source: str = "file"                          # file | web
 
     @property
     def password(self) -> str:
+        if self.secret:
+            return self.secret
         value = os.environ.get(self.password_env, "")
         if not value:
             raise RuntimeError(
@@ -94,6 +99,11 @@ class Account:
             "aliases": list(self.aliases),
         }
 
+    def admin_view(self) -> dict:
+        d = {k: getattr(self, k) for k in Account.__dataclass_fields__ if k != "secret"}
+        d["has_password"] = bool(self.secret or os.environ.get(self.password_env))
+        return d
+
 
 @dataclass
 class Settings:
@@ -104,39 +114,53 @@ class Settings:
     max_pending_registrations: int = 20
     notify_webhook_url: str = ""
     public_url: str = ""
+    secret_key: str = ""
 
 
-def load_accounts(path: str) -> dict[str, Account]:
-    p = Path(path)
-    if not p.exists():
-        return {}
-    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+def build_account(raw: dict, secret: str = "", source: str = "file") -> Account:
+    """Kontoeintrag prüfen und mit Anbieter-Voreinstellungen ergänzen."""
+    provider = raw.pop("provider", None) or ""
+    merged: dict = {}
+    if provider:
+        if provider not in PROVIDERS:
+            raise ValueError(f"Unbekannter Anbieter '{provider}'. Bekannt: {', '.join(PROVIDERS)}")
+        merged.update(PROVIDERS[provider])
+    merged.update({k: v for k, v in raw.items() if v not in (None, "")})
+    acc_id = str(merged.get("id", "")).strip()
+    if not ACCOUNT_ID_RE.match(acc_id):
+        raise ValueError(f"Ungültige Konto-ID '{acc_id}' (erlaubt: a-z, 0-9, _ und -)")
+    if not merged.get("email") or "@" not in str(merged["email"]):
+        raise ValueError(f"Konto '{acc_id}': gültige 'email' fehlt")
+    merged.setdefault("username", merged["email"])
+    merged.setdefault("password_env", f"MAILHUB_PW_{acc_id.upper().replace('-', '_')}")
+    if not merged.get("imap_host") or not merged.get("smtp_host"):
+        raise ValueError(f"Konto '{acc_id}': imap_host/smtp_host fehlen (oder 'provider' angeben)")
+    if merged.get("smtp_security", "starttls") not in ("ssl", "starttls", "none"):
+        raise ValueError(f"Konto '{acc_id}': smtp_security muss ssl, starttls oder none sein")
+    known = set(Account.__dataclass_fields__) - {"secret", "source", "provider"}
+    unknown = set(merged) - known
+    if unknown:
+        raise ValueError(f"Konto '{acc_id}': unbekannte Felder {sorted(unknown)}")
+    merged["aliases"] = [str(a).strip() for a in merged.get("aliases") or [] if str(a).strip()]
+    return Account(**merged, provider=provider, secret=secret, source=source)
+
+
+def load_accounts(path: str, inline_yaml: str | None = None) -> dict[str, Account]:
+    """Konten laden – aus inline_yaml (z. B. Cloud-Secret MAILHUB_ACCOUNTS_YAML) oder Datei."""
+    if inline_yaml:
+        text = inline_yaml
+    else:
+        p = Path(path)
+        if not p.exists():
+            return {}
+        text = p.read_text(encoding="utf-8")
+    data = yaml.safe_load(text) or {}
     accounts: dict[str, Account] = {}
     for raw in data.get("accounts", []) or []:
-        raw = dict(raw)
-        provider = raw.pop("provider", None)
-        merged: dict = {}
-        if provider:
-            if provider not in PROVIDERS:
-                raise ValueError(f"Unbekannter Anbieter '{provider}'. Bekannt: {', '.join(PROVIDERS)}")
-            merged.update(PROVIDERS[provider])
-        merged.update(raw)
-        acc_id = str(merged.get("id", "")).strip()
-        if not ACCOUNT_ID_RE.match(acc_id):
-            raise ValueError(f"Ungültige Konto-ID '{acc_id}' (erlaubt: a-z, 0-9, _ und -)")
-        if acc_id in accounts:
-            raise ValueError(f"Konto-ID '{acc_id}' ist doppelt vergeben")
-        if not merged.get("email"):
-            raise ValueError(f"Konto '{acc_id}': 'email' fehlt")
-        merged.setdefault("username", merged["email"])
-        merged.setdefault("password_env", f"MAILHUB_PW_{acc_id.upper().replace('-', '_')}")
-        if not merged.get("imap_host") or not merged.get("smtp_host"):
-            raise ValueError(f"Konto '{acc_id}': imap_host/smtp_host fehlen (oder 'provider' angeben)")
-        known = set(Account.__dataclass_fields__)
-        unknown = set(merged) - known
-        if unknown:
-            raise ValueError(f"Konto '{acc_id}': unbekannte Felder {sorted(unknown)}")
-        accounts[acc_id] = Account(**merged)
+        acc = build_account(dict(raw))
+        if acc.id in accounts:
+            raise ValueError(f"Konto-ID '{acc.id}' ist doppelt vergeben")
+        accounts[acc.id] = acc
     return accounts
 
 
@@ -155,4 +179,5 @@ def load_settings() -> Settings:
         max_pending_registrations=int(os.environ.get("MAILHUB_MAX_PENDING_REGISTRATIONS", "20")),
         notify_webhook_url=os.environ.get("MAILHUB_NOTIFY_WEBHOOK", ""),
         public_url=os.environ.get("MAILHUB_PUBLIC_URL", "").rstrip("/"),
+        secret_key=os.environ.get("MAILHUB_SECRET_KEY", "") or token,
     )

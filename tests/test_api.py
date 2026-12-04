@@ -1,4 +1,5 @@
 import email
+import json
 import threading
 import time
 
@@ -189,3 +190,57 @@ def test_smtp_send_real(tmp_path, monkeypatch):
     env = received[0]
     assert set(env.rcpt_tos) == {"a@x.org", "secret@x.org"}
     assert b"secret@x.org" not in env.content
+
+
+def test_mcp_over_http(env):
+    """MCP-Endpunkt im Server: Auth per Header und per Pfad, Admin-Token abgelehnt."""
+    c, backend = env
+    reg = register(c)
+    key = reg["api_key"]
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "1"}}}
+    hdr = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    with c:  # Lifespan starten (MCP-Session-Manager)
+        assert c.post("/mcp", json=init, headers=hdr).status_code == 401
+        assert c.post(f"/mcp/{key}", json=init, headers=hdr).status_code == 403  # noch nicht freigegeben
+        c.post(f"/api/admin/bots/{reg['bot_id']}/approve", json={}, headers=H(ADMIN))
+        assert c.post("/mcp", json=init, headers={**hdr, **H(ADMIN)}).status_code == 403
+        r = c.post(f"/mcp/{key}", json=init, headers=hdr)
+        assert r.status_code == 200, r.text
+        tools = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                       headers={**hdr, **H(key), "MCP-Protocol-Version": "2025-06-18"}).json()
+        names = {t["name"] for t in tools["result"]["tools"]}
+        assert {"list_accounts", "read_message", "draft_reply"} <= names and "approve" not in str(names)
+        call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "draft_reply", "arguments": {"account_id": "icloud", "uid": 7, "body": "Ja"}}}
+        r = c.post(f"/mcp/{key}", json=call, headers={**hdr, "MCP-Protocol-Version": "2025-06-18"}).json()
+        assert not r["result"].get("isError"), r
+        assert "pending" in json.dumps(r)
+        assert backend.sent == []
+
+
+def test_accounts_managed_in_web(tmp_path):
+    db = str(tmp_path / "hub.db")
+    settings = Settings(admin_token=ADMIN, db_path=db, accounts_file="")
+    backend = FakeBackend()
+    c = TestClient(create_app(settings, {}, Store(db, ADMIN), backend))
+    body = {"id": "gmx", "provider": "gmx", "email": "me@gmx.de", "password": "app-pw-123",
+            "aliases": ["alt@gmx.de"]}
+    r = c.post("/api/admin/accounts", json=body, headers=H(ADMIN))
+    assert r.status_code == 200, r.text
+    assert r.json()["account"]["imap_host"] == "imap.gmx.net" and "secret" not in r.json()["account"]
+    assert "app-pw-123" not in open(db, "rb").read().decode("latin-1")  # verschlüsselt gespeichert
+    # Neustart: Konto + Passwort wieder da
+    c2 = TestClient(create_app(settings, {}, Store(db, ADMIN), backend))
+    acc = c2.get("/api/admin/accounts", headers=H(ADMIN)).json()[0]
+    assert acc["id"] == "gmx" and acc["has_password"] and acc["aliases"] == ["alt@gmx.de"]
+    # Ändern ohne Passwort behält das alte
+    assert c2.post("/api/admin/accounts", json={**body, "password": None, "name": "Ich"},
+                   headers=H(ADMIN)).json()["account"]["has_password"]
+    # Bots dürfen keine Konten verwalten
+    reg = register(c2)
+    c2.post(f"/api/admin/bots/{reg['bot_id']}/approve", json={}, headers=H(ADMIN))
+    assert c2.get("/api/admin/accounts", headers=H(reg["api_key"])).status_code == 403
+    assert c2.delete("/api/admin/accounts/gmx", headers=H(ADMIN)).json()["ok"]
+    assert c2.get("/api/accounts", headers=H(ADMIN)).json() == []
