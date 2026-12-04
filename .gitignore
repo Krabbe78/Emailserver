@@ -7,3 +7,4 @@ config/accounts.yaml
 data/*
 !data/.gitkeep
 .pytest_cache/
+*.whl
