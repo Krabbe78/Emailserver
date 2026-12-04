@@ -1,0 +1,37 @@
+# Kopieren nach config/accounts.yaml und anpassen.
+# Passwörter NIE hier eintragen! Jedes Konto liest sein Passwort aus der
+# Umgebungsvariable MAILHUB_PW_<ID> (z. B. MAILHUB_PW_ICLOUD) – oder aus password_env.
+# Fast alle Anbieter verlangen ein App-spezifisches Passwort (siehe README).
+#
+# Bekannte Anbieter (provider): icloud, gmail, gmx, webde, tonline, ionos, posteo
+# Sonst imap_host/imap_port/smtp_host/smtp_port/smtp_security (ssl|starttls|none) selbst setzen.
+
+accounts:
+  - id: icloud
+    provider: icloud
+    email: vorname.nachname@icloud.com
+    username: vorname.nachname@icloud.com   # Apple-ID-Mailadresse
+    name: Vorname Nachname                  # Anzeigename beim Senden
+    aliases:                                # weitere Adressen desselben Postfachs;
+      - alias@icloud.com                    # Antworten gehen automatisch vom Alias raus,
+      - ich@meine-domain.de                 # an den die Mail adressiert war
+
+  - id: gmail
+    provider: gmail
+    email: vorname.nachname@gmail.com
+    name: Vorname Nachname
+
+  - id: gmx
+    provider: gmx
+    email: name@gmx.de
+
+  - id: firma
+    email: info@meine-firma.de
+    imap_host: imap.meine-firma.de
+    imap_port: 993
+    smtp_host: smtp.meine-firma.de
+    smtp_port: 587
+    smtp_security: starttls
+    # sent_folder: "Gesendete Elemente"     # nur falls nicht automatisch erkannt
+    # trash_folder: "Gelöschte Elemente"
+    # save_sent: true                        # Kopie in "Gesendet" ablegen

@@ -1,0 +1,28 @@
+services:
+  mailhub:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+    expose:
+      - "8000"
+
+  # Automatisches HTTPS (Let's Encrypt). Domain muss per DNS auf den Server zeigen.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - MAILHUB_DOMAIN=${MAILHUB_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - mailhub
+
+volumes:
+  caddy_data:
