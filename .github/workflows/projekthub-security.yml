@@ -1,0 +1,30 @@
+name: ProjektHub Security
+on:
+  push:
+    paths: ["projekthub/**", "requirements-projekthub.txt", "tests/test_projekthub.py", ".github/workflows/projekthub-security.yml"]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"   # wöchentliche Schwachstellenprüfung (CRA: Schwachstellenbehandlung)
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-projekthub.txt pytest pip-audit bandit cyclonedx-bom
+      - name: Tests
+        run: pytest -q tests/test_projekthub.py
+      - name: Statische Sicherheitsanalyse (Bandit)
+        run: bandit -q -r projekthub -ll
+      - name: Bekannte Schwachstellen in Abhängigkeiten (pip-audit)
+        run: pip-audit -r requirements-projekthub.txt
+      - name: SBOM erzeugen (CycloneDX, CRA Anhang I Teil II)
+        run: cyclonedx-py requirements requirements-projekthub.txt -o sbom-projekthub.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-projekthub
+          path: sbom-projekthub.cdx.json

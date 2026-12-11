@@ -1,0 +1,30 @@
+# Start: docker compose -f docker-compose.projekthub.yml --env-file .env.projekthub up -d
+services:
+  projekthub:
+    build:
+      context: .
+      dockerfile: Dockerfile.projekthub
+    restart: unless-stopped
+    env_file: .env.projekthub
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    volumes:
+      - ./data:/app/data
+    expose:
+      - "8100"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      - PROJEKTHUB_DOMAIN=${PROJEKTHUB_DOMAIN}
+    volumes:
+      - ./Caddyfile.projekthub:/etc/caddy/Caddyfile:ro
+      - caddy_data_ph:/data
+    depends_on: [projekthub]
+
+volumes:
+  caddy_data_ph:

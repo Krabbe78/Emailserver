@@ -8,3 +8,4 @@ data/*
 !data/.gitkeep
 .pytest_cache/
 *.whl
+.env.projekthub

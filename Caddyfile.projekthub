@@ -1,0 +1,5 @@
+{$PROJEKTHUB_DOMAIN} {
+	encode gzip
+	reverse_proxy projekthub:8100
+	header -Server
+}

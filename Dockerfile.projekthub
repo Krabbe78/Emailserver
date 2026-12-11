@@ -1,0 +1,13 @@
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements-projekthub.txt .
+RUN pip install --no-cache-dir -r requirements-projekthub.txt
+COPY projekthub ./projekthub
+RUN useradd -r -u 10002 projekthub && mkdir -p /app/data && chown projekthub /app/data
+USER projekthub
+ENV PROJEKTHUB_HOST=0.0.0.0 PROJEKTHUB_PORT=8100 PROJEKTHUB_DB=/app/data/projekthub.sqlite3 \
+    PROJEKTHUB_TRUSTED_PROXIES=*
+EXPOSE 8100
+HEALTHCHECK CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8100/health')"
+CMD ["python", "-m", "projekthub"]

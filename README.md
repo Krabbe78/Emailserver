@@ -1,5 +1,11 @@
 # MailHub – ein Zugang für alle E-Mail-Konten
 
+> **Neu in diesem Repository: ProjektHub**, ein Projektmanagement-Tool vom Angebot bis zum Projektabschluss
+> (Angebot, Auftragseingang, Auftragsabwicklung, Controlling, Rechnungsstellung) mit optionalen Schnittstellen zu
+> PSI Penta, SAP S/4HANA, MS Planner, Microsoft 365, Evidanza und PSI Stundenbogen. Siehe
+> [docs/projekthub/README.md](docs/projekthub/README.md) und das
+> [Sicherheitskonzept](docs/projekthub/SICHERHEITSKONZEPT.md).
+
 MailHub bündelt alle deine Mailadressen (iCloud, Gmail, GMX, web.de, eigene Domain, …)
 hinter **einer** abgesicherten Schnittstelle. Du und von dir freigegebene Bots (z. B. Claude)
 können damit Mails **lesen, durchsuchen, verschieben, markieren, löschen und beantworten**.

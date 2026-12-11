@@ -1,0 +1,7 @@
+# ProjektHub – Laufzeitabhängigkeiten (Versionen in CI per pip-audit geprüft)
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+cryptography>=42
+# optional: KI-Assistent (nur wenn die Schnittstelle „ki“ aktiviert wird)
+anthropic>=2.0
